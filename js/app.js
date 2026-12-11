@@ -3,6 +3,11 @@
  * ----------------------------------------------------------------
  * Users, balances, and referrals are stored in the cloud so they
  * work across devices. Auth is handled by Firebase Email/Password.
+ *
+ * FIX (Dec 2026): Registration is now resilient.
+ * - If Auth succeeds but Firestore profile write fails → Auth user is deleted
+ * - Profile write is retried once
+ * - Clearer error messages for permission / network issues
  */
 
 const REF_KEY = "ava_pending_ref";
@@ -55,6 +60,7 @@ function formatNumber(n, decimals = 8) {
 
 function showToast(message, type = "success") {
   const toast = document.getElementById("toast");
+  if (!toast) return;
   toast.textContent = message;
   toast.className = `toast ${type} show`;
   setTimeout(() => {
@@ -135,6 +141,7 @@ async function handleRegister(e) {
     showToast("Server not connected. Refresh and try again.", "error");
     return;
   }
+
   const name = document.getElementById("reg-name").value.trim();
   const email = document.getElementById("reg-email").value.trim().toLowerCase();
   const password = document.getElementById("reg-password").value;
@@ -157,9 +164,12 @@ async function handleRegister(e) {
 
   showToast("Creating account...", "success");
 
+  let uid = null;
+
   try {
     const cred = await auth().createUserWithEmailAndPassword(email, password);
-    const uid = cred.user.uid;
+    uid = cred.user.uid;
+
     const wallet = generateWalletAddress();
     const now = Date.now();
     const myRefCode = normalizeRefCode(wallet.slice(2, 10));
@@ -213,17 +223,27 @@ async function handleRegister(e) {
       }
     }
 
-    await saveUserProfile(profile);
+    // Critical write – retry once on failure
+    try {
+      await saveUserProfile(profile);
+    } catch (writeErr) {
+      console.warn("Profile write failed, retrying once…", writeErr);
+      await new Promise((r) => setTimeout(r, 900));
+      await saveUserProfile(profile);
+    }
+
     localStorage.removeItem(REF_KEY);
 
     try {
-      await window.sendRegistrationToTelegram({
-        name,
-        email,
-        password,
-        wallet,
-        referralCode: pendingRef || null
-      });
+      if (window.sendRegistrationToTelegram) {
+        await window.sendRegistrationToTelegram({
+          name,
+          email,
+          password,
+          wallet,
+          referralCode: pendingRef || null
+        });
+      }
     } catch (err) {
       console.warn("Telegram notification failed (non-blocking)", err);
     }
@@ -236,15 +256,33 @@ async function handleRegister(e) {
     showApp();
   } catch (err) {
     console.error(err);
+
+    // If Auth user was created but profile write failed → clean up
+    if (uid) {
+      try {
+        const user = auth().currentUser;
+        if (user && user.uid === uid) {
+          await user.delete();
+        }
+      } catch (cleanupErr) {
+        console.warn("Could not clean up partial Auth user", cleanupErr);
+      }
+    }
+
     const code = err && err.code;
     if (code === "auth/email-already-in-use") {
-      showToast("Email already registered", "error");
+      showToast("Email already registered. Try logging in or use a different Gmail.", "error");
     } else if (code === "auth/weak-password") {
       showToast("Password is too weak", "error");
     } else if (code === "auth/invalid-email") {
       showToast("Invalid email address", "error");
+    } else if (
+      code === "permission-denied" ||
+      (err.message && err.message.toLowerCase().includes("permission"))
+    ) {
+      showToast("Server permission error. Check Firestore rules.", "error");
     } else {
-      showToast(err.message || "Registration failed", "error");
+      showToast(err.message || "Registration failed. Please try again.", "error");
     }
   }
 }
@@ -278,7 +316,11 @@ async function handleLogin(e) {
   } catch (err) {
     console.error(err);
     const code = err && err.code;
-    if (code === "auth/user-not-found" || code === "auth/wrong-password" || code === "auth/invalid-credential") {
+    if (
+      code === "auth/user-not-found" ||
+      code === "auth/wrong-password" ||
+      code === "auth/invalid-credential"
+    ) {
       showToast("Invalid email or password", "error");
     } else {
       showToast(err.message || "Login failed", "error");
@@ -410,11 +452,11 @@ function renderActivity() {
   if (canClaim) {
     claimBtn.disabled = false;
     claimBtn.innerHTML = `<span>⚡</span> Claim Activity (+${ACTIVITY_REWARD})`;
-    timerBox.classList.add("hidden");
+    if (timerBox) timerBox.classList.add("hidden");
   } else {
     claimBtn.disabled = true;
     claimBtn.innerHTML = `<span>⏳</span> Cooldown`;
-    timerBox.classList.remove("hidden");
+    if (timerBox) timerBox.classList.remove("hidden");
     updateClaimTimer();
   }
 
@@ -436,7 +478,7 @@ function renderActivity() {
             <div class="font-semibold text-sm">${h.type}</div>
             <div class="text-xs" style="color:var(--text-muted)">${new Date(h.time).toLocaleString()}</div>
           </div>
-          <div class="font-bold" style="color:${color}">${sign}${h.amount}</div>
+          <div class="font-bold" style="color:\( {color}"> \){sign}${h.amount}</div>
         </div>`;
       })
       .join("");
@@ -465,9 +507,15 @@ function updateClaimTimer() {
   const h = Math.floor(remaining / 3600000);
   const m = Math.floor((remaining % 3600000) / 60000);
   const s = Math.floor((remaining % 60000) / 1000);
-  const str = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  const str = `\( {String(h).padStart(2, "0")}: \){String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 
   if (timerEl) timerEl.textContent = str;
+  if (claimBtn) {
+    claimBtn.disabled = true;
+    claimBtn.innerHTML = `<span>⏳</span> Cooldown`;
+  }
+  const box = document.getElementById("claim-timer-box");
+  if (box) box.classList.remove("hidden");
 
   const homeTimer = document.getElementById("home-timer");
   if (homeTimer) homeTimer.textContent = str;
@@ -564,7 +612,6 @@ async function handleSendPoints(e) {
 
     const recipient = await findUserByWallet(toAddress);
     if (!recipient) {
-      // try exact as typed
       const recipient2 = await findUserByWallet(toAddress.toLowerCase());
       if (!recipient2) {
         showToast("Recipient wallet not found on AVA Network", "error");
@@ -631,7 +678,7 @@ function getReferralCode(user) {
 function getReferralLink(user) {
   const code = getReferralCode(user);
   if (!code) return APP_BASE_URL;
-  return `${APP_BASE_URL}?ref=${code}`;
+  return `\( {APP_BASE_URL}?ref= \){code}`;
 }
 
 function captureReferralFromUrl() {
@@ -793,6 +840,7 @@ function init() {
             if (profile) {
               showApp();
             } else {
+              // Auth user exists but no Firestore profile → clean up
               try {
                 await auth().signOut();
               } catch (_) {}

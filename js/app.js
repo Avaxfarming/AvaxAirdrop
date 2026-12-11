@@ -4,10 +4,10 @@
  * Users, balances, and referrals are stored in the cloud so they
  * work across devices. Auth is handled by Firebase Email/Password.
  *
- * FIX (Dec 2026): Registration is now resilient.
- * - If Auth succeeds but Firestore profile write fails → Auth user is deleted
- * - Profile write is retried once
- * - Clearer error messages for permission / network issues
+ * FIX (Dec 2026):
+ * - Registration is resilient (Auth cleanup + profile retry)
+ * - Referral credit to another user is non-blocking (won't break signup)
+ * - Referral link correctly uses APP_BASE_URL
  */
 
 const REF_KEY = "ava_pending_ref";
@@ -120,7 +120,6 @@ async function findUserByWallet(wallet) {
     .limit(1)
     .get();
   if (q.empty) {
-    // case-insensitive fallback
     const q2 = await db()
       .collection(USERS_COL)
       .where("wallet", "==", wallet.toLowerCase())
@@ -191,39 +190,49 @@ async function handleRegister(e) {
 
     let referralApplied = false;
 
+    // Referral must NEVER block registration.
+    // Writing to another user's doc often fails under strict Firestore rules.
     if (pendingRef && pendingRef.length >= 6 && pendingRef !== myRefCode) {
-      const referrer = await findUserByRefCode(pendingRef);
-      if (referrer && referrer.uid !== uid) {
-        // Credit referrer in cloud
-        const refHistory = Array.isArray(referrer.history) ? referrer.history.slice() : [];
-        refHistory.push({
-          type: `Referral bonus (${name})`,
-          amount: REFERRAL_BONUS,
-          time: now
-        });
-        await userDoc(referrer.uid).set(
-          {
-            referrals: (referrer.referrals || 0) + 1,
-            balance: +((referrer.balance || 0) + REFERRAL_BONUS).toFixed(8),
-            history: refHistory
-          },
-          { merge: true }
-        );
+      try {
+        const referrer = await findUserByRefCode(pendingRef);
+        if (referrer && referrer.uid !== uid) {
+          profile.referredBy = referrer.wallet || pendingRef;
+          profile.balance = REFEREE_BONUS;
+          profile.history.push({
+            type: "Welcome referral bonus",
+            amount: REFEREE_BONUS,
+            time: now
+          });
+          referralApplied = true;
 
-        profile.referredBy = referrer.wallet || pendingRef;
-        profile.balance = REFEREE_BONUS;
-        profile.history.push({
-          type: "Welcome referral bonus",
-          amount: REFEREE_BONUS,
-          time: now
-        });
-        referralApplied = true;
-      } else if (!referrer) {
-        showToast("Invalid referral code – account created without bonus", "error");
+          // Best-effort credit to referrer (ignore permission errors)
+          try {
+            const refHistory = Array.isArray(referrer.history) ? referrer.history.slice() : [];
+            refHistory.push({
+              type: `Referral bonus (${name})`,
+              amount: REFERRAL_BONUS,
+              time: now
+            });
+            await userDoc(referrer.uid).set(
+              {
+                referrals: (referrer.referrals || 0) + 1,
+                balance: +((referrer.balance || 0) + REFERRAL_BONUS).toFixed(8),
+                history: refHistory
+              },
+              { merge: true }
+            );
+          } catch (refWriteErr) {
+            console.warn("Could not credit referrer (rules?). New user still gets bonus.", refWriteErr);
+          }
+        } else if (!referrer) {
+          showToast("Invalid referral code – account created without bonus", "error");
+        }
+      } catch (refErr) {
+        console.warn("Referral lookup failed (non-blocking)", refErr);
       }
     }
 
-    // Critical write – retry once on failure
+    // Critical: always save the new user's own profile
     try {
       await saveUserProfile(profile);
     } catch (writeErr) {
@@ -359,7 +368,6 @@ function switchAuthTab(tab) {
   const target = tab === "register" ? "register" : "login";
   preferredAuthTab = target;
 
-  // Prefer the early inline implementation if present (most reliable for UI)
   if (window.switchAuthTab && window.switchAuthTab !== switchAuthTab) {
     try {
       window.switchAuthTab(target);
@@ -397,7 +405,6 @@ function switchAuthTab(tab) {
   }
 }
 
-// Do not overwrite the inline switchAuthTab; keep it as the primary UI switcher.
 window.handleLogout = handleLogout;
 window.copyAddress = copyAddress;
 window.copyRefLink = copyRefLink;
@@ -603,7 +610,6 @@ async function handleSendPoints(e) {
   showToast("Sending...", "success");
 
   try {
-    // Refresh sender balance from cloud
     const fresh = await loadUserProfile(user.uid);
     if (!fresh || amount > fresh.balance) {
       showToast("Insufficient balance", "error");
@@ -715,7 +721,6 @@ async function renderReferrals() {
   let user = getCurrentUser();
   if (!user) return;
 
-  // Refresh from cloud so referral counts stay accurate across devices
   try {
     user = (await loadUserProfile(user.uid)) || user;
   } catch (err) {
@@ -817,17 +822,14 @@ function init() {
 
   if (claimBtn) claimBtn.addEventListener("click", claimActivity);
 
-  // Default to login form visible
   switchAuthTab("login");
 
-  // Prefill referral + open register if link was used
   if (localStorage.getItem(REF_KEY)) {
     switchAuthTab("register");
     const refInput = document.getElementById("reg-referral");
     if (refInput) refInput.value = localStorage.getItem(REF_KEY);
   }
 
-  // Firebase auth state (guard if SDK failed to load)
   if (!firebaseReady()) {
     console.error("Firebase not ready – UI still works, auth will fail until SDK loads");
     showToast("Connecting to server… if this stays, check your network", "error");
@@ -840,7 +842,6 @@ function init() {
             if (profile) {
               showApp();
             } else {
-              // Auth user exists but no Firestore profile → clean up
               try {
                 await auth().signOut();
               } catch (_) {}
@@ -854,7 +855,6 @@ function init() {
           }
         } else {
           currentUserProfile = null;
-          // Do not force-reset the tab the user already chose
           document.getElementById("auth-screen").classList.remove("hidden");
           document.getElementById("app-screen").classList.add("hidden");
           if (localStorage.getItem(REF_KEY)) {
